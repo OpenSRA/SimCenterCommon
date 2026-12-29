@@ -73,7 +73,10 @@ private:
     QGISVisualizationWidget* theVisualizationWidget;
     QgsMapCanvas *mainCanvas = nullptr;
 
-    QgsVectorLayer* currentLayer = nullptr;
+    // The shared project can remove a layer while this secondary map remains
+    // alive (for example, when results are re-imported).  QPointer prevents a
+    // later layer-tree click from dereferencing that deleted QObject.
+    QPointer<QgsVectorLayer> currentLayer;
 
     // The canvas is the QObject parent of the tools
     QPointer<QgsMapTool> panTool;

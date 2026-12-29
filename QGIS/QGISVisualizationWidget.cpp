@@ -51,6 +51,7 @@ UPDATES, ENHANCEMENTS, OR MODIFICATIONS.
 // Test to delete end
 
 #include <qgsuserprofilemanager.h>
+#include <qgsexception.h>
 #include <qgslayertreeutils.h>
 #include <qgslayertreeview.h>
 #include <qgisapp.h>
@@ -95,18 +96,23 @@ UPDATES, ENHANCEMENTS, OR MODIFICATIONS.
 #include <qgssinglesymbolrenderer.h>
 
 #include <QStandardPaths>
+#include <QDockWidget>
+#include <QResizeEvent>
 #include <QSplitter>
+#include <QTimer>
 #include <QApplication>
 #include <Utils/FileOperations.h>
 
 QGISVisualizationWidget::QGISVisualizationWidget(QMainWindow *parent) : VisualizationWidget(parent)
 {
 
-    QSplitter* mainWidget = new QSplitter(this);
+    mainSplitter = new QSplitter(this);
+    QSplitter* mainWidget = mainSplitter.data();
     mainWidget->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
+    mainWidget->setChildrenCollapsible(false);
 
     QVBoxLayout *mainLayout = new QVBoxLayout(this);
-    //mainLayout->setMargin(0);
+    mainLayout->setContentsMargins(0, 0, 0, 0);
 
     mainLayout->addWidget(mainWidget);
 
@@ -175,6 +181,9 @@ QGISVisualizationWidget::QGISVisualizationWidget(QMainWindow *parent) : Visualiz
     }
 
     qgis->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
+    // QGIS's many toolbars produce a large minimum size hint. As an embedded
+    // widget, it must be allowed to shrink so the map canvas follows its host.
+    qgis->setMinimumSize(1, 1);
 
     //    QThread *thread = new QThread();
     //    qgis->moveToThread(thread);
@@ -184,8 +193,6 @@ QGISVisualizationWidget::QGISVisualizationWidget(QMainWindow *parent) : Visualiz
 
     layerTreeView = qgis->layerTreeView();
 
-    qgis->mapCanvas()->setCenter(QgsPointXY(37.8717450069,-122.2609607382));
-
 //#ifdef OpenSRA
 //    auto crs = QgsCoordinateReferenceSystem(QStringLiteral("EPSG:4326"));
 //#else
@@ -194,8 +201,13 @@ QGISVisualizationWidget::QGISVisualizationWidget(QMainWindow *parent) : Visualiz
 
     qgis->mapCanvas()->setDestinationCrs(crs);
 
-    auto leftHandWidget = new QWidget();
+    controlsPane = new QWidget();
+    auto* leftHandWidget = controlsPane.data();
     leftHandWidget->setContentsMargins(0,0,0,0);
+    // No maximum width: the user may widen this pane via the splitter to read
+    // long layer names in full. The responsive layout only proposes a default.
+    leftHandWidget->setMinimumWidth(150);
+    leftHandWidget->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
 
     QVBoxLayout* leftHandLayout = new QVBoxLayout(leftHandWidget);
     //leftHandLayout->setMargin(0);
@@ -257,6 +269,15 @@ QGISVisualizationWidget::QGISVisualizationWidget(QMainWindow *parent) : Visualiz
 
     mainWidget->addWidget(leftHandWidget);
     mainWidget->addWidget(qgis);
+    mainWidget->setStretchFactor(0, 0);
+    mainWidget->setStretchFactor(1, 1);
+    mainWidget->setSizes({280, 720});
+
+    // A manual drag of the splitter handle is a deliberate choice of pane
+    // width; remember it so the responsive layout stops overriding it.
+    // (Programmatic setSizes() calls do not emit splitterMoved.)
+    connect(mainWidget, &QSplitter::splitterMoved, this,
+            [this]() { userAdjustedControlsPane = true; });
 
     this->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
 
@@ -294,7 +315,50 @@ QGISVisualizationWidget::QGISVisualizationWidget(QMainWindow *parent) : Visualiz
     buttonHandle->setArrowType(Qt::RightArrow);
     buttonHandle->setStyleSheet("QToolButton{border:0px solid}; QToolButton:pressed {border:0px solid}");
     buttonHandle->setIconSize(buttonHandle->size());
+    // The arrow is decorative; without this it swallows mouse events and the
+    // splitter handle underneath can never be dragged.
+    buttonHandle->setAttribute(Qt::WA_TransparentForMouseEvents);
     layout->addWidget(buttonHandle);
+
+#ifdef OpenSRA
+    // Start with the embedded Browser/Layers panels hidden: the layer tree is
+    // already available in the controls pane. They remain reopenable through
+    // the QGIS View > Panels menu for the current session.
+    hideBrowserLayersDocks();
+
+    // Apply the intended Bay Area startup view after the main window has been
+    // laid out. The former code passed latitude as x and longitude as y before
+    // setting the EPSG:3857 canvas CRS, and adding the basemap subsequently
+    // reset the view to a 1:270 million world extent. Deferring this operation
+    // produces a useful filled canvas without affecting later user pan/zoom or
+    // the automatic zoom performed when assets/results are loaded.
+    QTimer::singleShot(0, this, [this]() {
+        // A dock shown via queued profile-restore events would undo the hide
+        // done at construction; enforce the default once the app settles.
+        hideBrowserLayersDocks();
+        updateResponsiveLayout();
+
+        // Dock resizing changes the map canvas geometry. Apply a geographic
+        // extent after that layout settles so the startup view is not zoomed
+        // unexpectedly by the Browser/Layers dock adjustment.
+        QTimer::singleShot(50, this, [this]() {
+            auto* canvas = qgis ? qgis->mapCanvas() : nullptr;
+            if (canvas == nullptr)
+                return;
+
+            try {
+                const QgsCoordinateReferenceSystem wgs84(QStringLiteral("EPSG:4326"));
+                const QgsCoordinateReferenceSystem canvasCrs = canvas->mapSettings().destinationCrs();
+                QgsCoordinateTransform toCanvas(wgs84, canvasCrs, QgsProject::instance());
+                const QgsRectangle bayAreaExtent(-122.55, 37.70, -122.05, 38.15);
+                canvas->setExtent(toCanvas.transformBoundingBox(bayAreaExtent));
+                canvas->refresh();
+            } catch (const QgsCsException& error) {
+                qDebug() << "Could not set the OpenSRA startup map extent:" << error.what();
+            }
+        });
+    });
+#endif
 
     //    testVectorLayer();
 
@@ -746,8 +810,82 @@ void QGISVisualizationWidget::handleClearAssetsMap(void)
         it.value()->clearSelectedAssets();
     }
 
-    handleBasemapSelection(0);
+    // Clearing selections must not replace the basemap chosen in the combo
+    // box. Only initialize it here if construction did not create one.
+    if (baseMapLayer == nullptr && baseMapCombo != nullptr)
+        handleBasemapSelection(baseMapCombo->currentIndex());
     
+}
+
+void QGISVisualizationWidget::resizeEvent(QResizeEvent* event)
+{
+    VisualizationWidget::resizeEvent(event);
+
+#ifdef OpenSRA
+    queueResponsiveLayoutUpdate();
+#endif
+}
+
+void QGISVisualizationWidget::queueResponsiveLayoutUpdate()
+{
+#ifdef OpenSRA
+    if (responsiveLayoutUpdatePending)
+        return;
+
+    responsiveLayoutUpdatePending = true;
+    QTimer::singleShot(0, this, [this]() {
+        responsiveLayoutUpdatePending = false;
+        updateResponsiveLayout();
+    });
+#endif
+}
+
+void QGISVisualizationWidget::updateResponsiveLayout()
+{
+#ifdef OpenSRA
+    if (mainSplitter == nullptr || controlsPane == nullptr || qgis == nullptr)
+        return;
+
+    // Allocate the OpenSRA layer/asset controls proportionally. On a laptop
+    // they contract to preserve the map; on a larger monitor they grow enough
+    // to keep labels and layer names readable.
+    // Respect a pane width the user set by dragging the splitter; only impose
+    // the proportional default while the user has not adjusted it.
+    if (!userAdjustedControlsPane)
+    {
+        const int availableWidth = mainSplitter->width();
+        const int controlsWidth = qBound(200, qRound(availableWidth * 0.18), 320);
+        mainSplitter->setSizes({controlsWidth,
+                                qMax(1, availableWidth - controlsWidth - mainSplitter->handleWidth())});
+    }
+
+    // QgisApp restores its Browser/Layers dock width from a shared QGIS
+    // profile. That stored width can be only about 100 px, leaving the dock
+    // contents clipped even when OpenSRA has ample room. Give the embedded
+    // docks a responsive width without imposing a large minimum on laptops.
+    const int qgisWidth = qgis->width();
+    const int dockWidth = qBound(110, qRound(qgisWidth * 0.19), 260);
+    QList<QDockWidget*> docks;
+    for (const auto& objectName : {QStringLiteral("Browser"), QStringLiteral("Layers")}) {
+        if (auto* dock = qgis->findChild<QDockWidget*>(objectName))
+            docks.append(dock);
+    }
+
+    if (!docks.isEmpty())
+        qgis->resizeDocks(docks, QList<int>(docks.size(), dockWidth), Qt::Horizontal);
+#endif
+}
+
+void QGISVisualizationWidget::hideBrowserLayersDocks()
+{
+    if (qgis == nullptr)
+        return;
+
+    // "Browser2" is QgisApp's second file-browser dock.
+    for (const auto& objectName : {QStringLiteral("Browser"), QStringLiteral("Browser2"), QStringLiteral("Layers")}) {
+        if (auto* dock = qgis->findChild<QDockWidget*>(objectName))
+            dock->hide();
+    }
 }
 
 
@@ -1205,8 +1343,10 @@ int QGISVisualizationWidget::createCustomClassBreakRenderer(const QString attrNa
     // qgsclassificationcustom
     QString methodId = "Custom";
     // QgsClassificationMethod *method = QgsApplication::classificationMethodRegistry()->method(methodId);
+    // QGIS 4: registry returns an OWNING unique_ptr, and setClassificationMethod() takes
+    // ownership — release() to hand it over, or the method is freed on scope exit and the
+    // first canvas repaint after the renderer is installed crashes (use-after-free)
     auto methodPtr = QgsApplication::classificationMethodRegistry()->method(methodId);
-    QgsClassificationMethod* method = methodPtr.get();  // non-owning
     
 
     QgsRangeList rngList;
@@ -1257,8 +1397,8 @@ int QGISVisualizationWidget::createCustomClassBreakRenderer(const QString attrNa
 
     QgsGraduatedSymbolRenderer* renderer = new QgsGraduatedSymbolRenderer(attrName,rngList);
 
-    // set method to renderer
-    renderer->setClassificationMethod(method);
+    // set method to renderer (renderer takes ownership)
+    renderer->setClassificationMethod(methodPtr.release());
 
     // create and set new renderer
     renderer->setClassAttribute(attrName);
@@ -1287,16 +1427,17 @@ void QGISVisualizationWidget::createPrettyGraduatedRenderer(const QString attrNa
 
     QString methodId = "Pretty";
     // QgsClassificationMethod *method = QgsApplication::classificationMethodRegistry()->method(methodId);
+    // QGIS 4: registry returns an OWNING unique_ptr and setClassificationMethod() takes
+    // ownership — release() to hand it over (use-after-free otherwise, see above)
     auto methodPtr = QgsApplication::classificationMethodRegistry()->method(methodId);
-    QgsClassificationMethod* method = methodPtr.get();  // non-owning
 
     QgsGraduatedSymbolRenderer* renderer = new QgsGraduatedSymbolRenderer(attrName);
 
     if(symbol != nullptr)
         renderer->setSourceSymbol(symbol);
 
-    // set method to renderer
-    renderer->setClassificationMethod(method);
+    // set method to renderer (renderer takes ownership)
+    renderer->setClassificationMethod(methodPtr.release());
 
     // create and set new renderer
     renderer->setClassAttribute(attrName);
@@ -1651,18 +1792,29 @@ void QGISVisualizationWidget::zoomToLayer(QgsMapLayer* layer)
       // QGIS 4 (Qt6) removed implicit CRS reprojection from setExtent() and layer->extent();
       // coordinates must be explicitly transformed to the canvas CRS before use.
       
+      // An empty/unpopulated layer reports a null extent, and QGIS 4's strict
+      // transformBoundingBox() throws QgsCsException ("Could not transform bounding
+      // box to target CRS") for extents that are not plausible source coordinates.
+      // Guard both cases and skip the zoom instead of surfacing an error.
       QgsRectangle extent = layer->extent();
-      auto canvasCrs = qgis->mapCanvas()->mapSettings().destinationCrs();
-      if (layer->crs() != canvasCrs) {
-          QgsCoordinateTransform transform(layer->crs(), canvasCrs, QgsProject::instance());
-          try {
-              extent = transform.transformBoundingBox(extent);
-          } catch (const QgsCsException &) {
-              this->errorMessage(transformErrorMessage("layer " + layer->name()));
-              return;
+      bool extentUsable = !extent.isNull();
+      if (extentUsable) {
+          auto canvasCrs = qgis->mapCanvas()->mapSettings().destinationCrs();
+          if (layer->crs() != canvasCrs) {
+              try {
+                  QgsCoordinateTransform transform(layer->crs(), canvasCrs, QgsProject::instance());
+                  extent = transform.transformBoundingBox(extent);
+              } catch (const QgsCsException &e) {
+                  qDebug() << "zoomToLayer: cannot transform extent of layer" << layer->name()
+                           << "to canvas CRS, skipping zoom:" << e.what();
+                  extentUsable = false;
+              }
           }
+      } else {
+          qDebug() << "zoomToLayer: layer" << layer->name() << "has an empty extent, skipping zoom";
       }
-      qgis->mapCanvas()->setExtent(extent);
+      if (extentUsable)
+          qgis->mapCanvas()->setExtent(extent);
 #else
       qgis->mapCanvas()->setExtent(layer->extent());
 #endif
@@ -2299,8 +2451,10 @@ QList<QgsMapLayer*> QGISVisualizationWidget::addVectorInGroup(const QString &lay
 
 #ifdef OpenSRA
     // force CRS=4326 - temp solution for incorrect inference of CRS during import
+    const QgsCoordinateReferenceSystem openSraCrs =
+        QgsCoordinateReferenceSystem::fromEpsgId(4326);
     for (int i=0; i<mapLayers.count(); ++i)
-        mapLayers.value(i)->setCrs(QgsCoordinateReferenceSystem("EPSG:4326"));
+        mapLayers.value(i)->setCrs(openSraCrs);
 #endif
 
     return mapLayers;
